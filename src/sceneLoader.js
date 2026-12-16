@@ -1,6 +1,7 @@
 import * as THREE from 'three/webgpu';
 import { GLTFToZincJSLoader } from './loaders/GLTFToZincJSLoader';
 import { OBJLoader } from './loaders/OBJLoader';
+import { PLYLoader } from './loaders/PLYLoader';
 import { PrimitivesLoader } from './loaders/primitivesLoader';
 import { STLLoader } from './loaders/STLLoader';
 import { Geometry } from './primitives/geometry';
@@ -26,6 +27,8 @@ const SceneLoader = function (sceneIn) {
   this.toBeDownloaded = 0;
   this.progressMap = {};
   let viewLoaded = false;
+  //The metadata being loaded provides the views, they may not be loaded yet
+  let viewExpected = false;
   let errorDownload = false;
   let generation = 0;
   const primitivesLoader = new PrimitivesLoader();
@@ -40,6 +43,7 @@ const SceneLoader = function (sceneIn) {
     this.toBeDownloaded = 0;
     this.progressMap = {};
     viewLoaded = false;
+    viewExpected = false;
     errorDownload = false;
   };
 
@@ -101,6 +105,7 @@ const SceneLoader = function (sceneIn) {
   };
 
   let loadMultipleViews = (referenceURL, views) => {
+    viewExpected = true;
     const defaultView = views.Default;
     if (views.Inline) {
       scene.setupMultipleViews(defaultView, views.Entries);
@@ -571,6 +576,40 @@ const SceneLoader = function (sceneIn) {
   };
 
   /**
+   * Read a PLY file into this scene. Files containing faces are presented as
+   * {@link Zinc.Geometry}, files with vertices only are presented as
+   * {@link Zinc.Pointset}. Per vertex colours are used when available.
+   *
+   * @param {STRING} url - location to the PLY file.
+   * @param {STRING} groupName - name to assign the primitive's groupname to.
+   * @param {Function} finishCallback - Callback function which will be called
+   * once the PLY primitive is succssfully loaded.
+   */
+  this.loadPLY = (region, url, groupName, finishCallback) => {
+    this.toBeDownloaded += 1;
+    const loader = new PLYLoader();
+    loader.crossOrigin = 'Anonymous';
+    loader.load(
+      url,
+      plyloader(
+        region,
+        Zinc.defaultMaterialColor,
+        Zinc.defaultOpacity,
+        false,
+        false,
+        groupName,
+        undefined,
+        undefined,
+        {},
+        finishCallback,
+        false,
+      ),
+      this.onProgress(url),
+      this.onError(finishCallback),
+    );
+  };
+
+  /**
    * Load a geometry into this scene, this is a subsequent called from
    * {@link Zinc.Scene#loadMetadataURL}, although it can be used to read
    * in geometry into the scene externally.
@@ -579,7 +618,7 @@ const SceneLoader = function (sceneIn) {
    * @param {Boolean} timeEnabled - Indicate if geometry morphing is enabled.
    * @param {Boolean} morphColour - Indicate if color morphing is enabled.
    * @param {STRING} groupName - name to assign the geometry's groupname to.
-   * @param {STRING} fileFormat - name supported formats are STL, OBJ and JSON.
+   * @param {STRING} fileFormat - name supported formats are STL, OBJ, PLY and JSON.
    * @param {Function} finishCallback - Callback function which will be called
    * once the geometry is succssfully loaded in.
    */
@@ -604,6 +643,29 @@ const SceneLoader = function (sceneIn) {
     let localMorphColour = 0;
     if (morphColour != undefined) localMorphColour = morphColour ? true : false;
     let loader = primitivesLoader;
+    if (fileFormat == 'PLY') {
+      loader = new PLYLoader();
+      loader.crossOrigin = 'Anonymous';
+      loader.load(
+        url,
+        plyloader(
+          region,
+          colour,
+          opacity,
+          localTimeEnabled,
+          localMorphColour,
+          groupName,
+          anatomicalId,
+          renderOrder,
+          options ? options : {},
+          finishCallback,
+          false,
+        ),
+        this.onProgress(url),
+        this.onError(finishCallback),
+      );
+      return;
+    }
     if (fileFormat == 'STL' || fileFormat == 'OBJ') {
       const typedLoader = fileFormat == 'STL' ? meshloader : objloader;
       loader = fileFormat == 'STL' ? new STLLoader() : new OBJLoader();
@@ -668,8 +730,8 @@ const SceneLoader = function (sceneIn) {
   //allCompletedCallback is called
   const metaFinishCallback = function (numberOfDownloaded, finishCallback, allCompletedCallback) {
     let downloadedItem = 0;
-    return (zincObject) => {
-      downloadedItem = downloadedItem + 1;
+    return (zincObject, options) => {
+      if (!options?.inlineObject) downloadedItem = downloadedItem + 1;
       if (zincObject && finishCallback != undefined && typeof finishCallback == 'function') {
         finishCallback(zincObject);
       }
@@ -712,6 +774,29 @@ const SceneLoader = function (sceneIn) {
     let isInline = options && options.isInline ? options.isInline : false;
     let anatomicalId = options && options.anatomicalId ? options.anatomicalId : undefined;
     let renderOrder = options && 'renderOrder' in options ? options.renderOrder : undefined;
+    if (options && options.fileFormat == 'PLY') {
+      const loader = new PLYLoader();
+      loader.crossOrigin = 'Anonymous';
+      loader.load(
+        url,
+        plyloader(
+          region,
+          Zinc.defaultMaterialColor,
+          Zinc.defaultOpacity,
+          localTimeEnabled,
+          localMorphColour,
+          groupName,
+          anatomicalId,
+          renderOrder,
+          options,
+          finishCallback,
+          true,
+        ),
+        this.onProgress(url),
+        this.onError(finishCallback),
+      );
+      return;
+    }
     if (isInline) {
       const object = primitivesLoader.parse(url);
       pointsetloader(
@@ -963,6 +1048,81 @@ const SceneLoader = function (sceneIn) {
     };
   };
 
+  //Internal loader for PLY files. PLYLoader returns a single BufferGeometry,
+  //it is indexed when the file contains faces, otherwise it is a point cloud.
+  //Faces are presented as a zinc geometry unless forcePoints is set,
+  //point clouds are always presented as a zinc pointset.
+  const plyloader = (
+    region,
+    colour,
+    opacity,
+    localTimeEnabled,
+    localMorphColour,
+    groupName,
+    anatomicalId,
+    renderOrder,
+    options,
+    finishCallback,
+    forcePoints,
+  ) => {
+    let hasColours = false;
+    //Surfaces default to a single material colour, enable per vertex
+    //colour when the file provides it.
+    const onSurfaceLoaded = (zincGeometry) => {
+      if (zincGeometry && hasColours) zincGeometry.setVertexColors(true);
+      if (finishCallback != undefined && typeof finishCallback == 'function') {
+        finishCallback(zincGeometry);
+      }
+    };
+    //Create both loaders now so their stale checks capture the current
+    //generation rather than the one at download completion.
+    const onPointsLoaded = pointsetloader(
+      region,
+      localTimeEnabled,
+      localMorphColour,
+      groupName,
+      anatomicalId,
+      renderOrder,
+      finishCallback,
+    );
+    const onMeshLoaded = meshloader(
+      region,
+      colour,
+      opacity,
+      localTimeEnabled,
+      localMorphColour,
+      groupName,
+      anatomicalId,
+      renderOrder,
+      options,
+      onSurfaceLoaded,
+    );
+    return (geometry) => {
+      hasColours = geometry.hasAttribute('color');
+      //PLYLoader keeps integer colours (e.g. uchar) as normalized integer
+      //attributes, zinc primitives expect float colours in the 0-1 range.
+      const colorAttribute = geometry.getAttribute('color');
+      if (colorAttribute && colorAttribute.normalized) {
+        const colors = new Float32Array(colorAttribute.count * colorAttribute.itemSize);
+        for (let i = 0; i < colorAttribute.count; i++) {
+          for (let j = 0; j < colorAttribute.itemSize; j++) {
+            colors[i * colorAttribute.itemSize + j] = colorAttribute.getComponent(i, j);
+          }
+        }
+        geometry.setAttribute(
+          'color',
+          new THREE.Float32BufferAttribute(colors, colorAttribute.itemSize),
+        );
+      }
+      if (forcePoints || !geometry.index) {
+        onPointsLoaded(geometry);
+        return;
+      }
+      if (!geometry.hasAttribute('normal')) geometry.computeVertexNormals();
+      onMeshLoaded(geometry);
+    };
+  };
+
   //Turn ISO 8601 duration string into an array.
   const parseDuration = (durationString) => {
     const regex =
@@ -1091,6 +1251,20 @@ const SceneLoader = function (sceneIn) {
             options,
           );
           break;
+        case 'glTF':
+          //Each object in the file is passed to finishCallback, the file
+          //is counted as downloaded once all of them are loaded. The views
+          //of the metadata take precedence over the ones in the file, and
+          //view all is left to the end of the metadata.
+          this.loadGLTF(region, newURL, finishCallback, finishCallback, {
+            ...options,
+            applyViews: () => !viewExpected && !viewLoaded,
+            viewAllFallback: false,
+            onViewsApplied: () => {
+              viewLoaded = true;
+            },
+          });
+          break;
         case 'Texture':
           this.loadTextureURL(region, newURL, groupName, finishCallback, options);
           break;
@@ -1114,6 +1288,7 @@ const SceneLoader = function (sceneIn) {
       }
       switch (item.Type) {
         case 'View':
+          viewExpected = true;
           if (isInline) {
             scene.setupMultipleViews('default', { default: newURL });
             viewLoaded = true;
@@ -1135,19 +1310,23 @@ const SceneLoader = function (sceneIn) {
    *
    * @param {String} url - URL to the GLTF file
    * @param {Function} finishCallback - Callback function which will be called
-   * once the glyphset is succssfully load in.
+   * with each zinc object in the file once it is loaded, or with
+   * { type: 'Error' } if the file can not be loaded.
+   * @param {Function} allCompletedCallback - Called once the file is loaded
+   * or has failed to load.
+   * @param {Object} options - See {@link GLTFToZincJSLoader#load}.
    */
   this.loadGLTF = (region, url, finishCallback, allCompletedCallback, options) => {
     const loader = new GLTFToZincJSLoader();
-    loader.load(
-      scene,
-      region,
-      url,
-      finishCallback,
-      allCompletedCallback,
-      options,
-      createStaleCheck(),
-    );
+    const isStale = createStaleCheck();
+    this.toBeDownloaded += 1;
+    const allCompleted = () => {
+      //The counter is reset when the loads are cancelled
+      if (!isStale()) --this.toBeDownloaded;
+      if (allCompletedCallback != undefined && typeof allCompletedCallback == 'function')
+        allCompletedCallback();
+    };
+    loader.load(scene, region, url, finishCallback, allCompleted, options, isStale);
   };
 
   let loadRegions = (currentRegion, referenceURL, regions, callback) => {
@@ -1232,7 +1411,8 @@ const SceneLoader = function (sceneIn) {
             array[i].Type === 'Glyph' ||
             array[i].Type === 'Points' ||
             array[i].Type === 'Lines' ||
-            array[i].Type === 'Texture')
+            array[i].Type === 'Texture' ||
+            array[i].Type === 'glTF')
         ) {
           count++;
         }
@@ -1334,6 +1514,7 @@ const SceneLoader = function (sceneIn) {
         scene.resetMetadata();
         scene.resetDuration();
         viewLoaded = false;
+        viewExpected = false;
         if (Array.isArray(metadata)) {
           loadVersionOne(
             targetRegion,
